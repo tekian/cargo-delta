@@ -47,32 +47,43 @@ impl<'a, H: Host> SnapshotCache<'a, H> {
         Ok(snapshot)
     }
 
-    pub fn baseline(&mut self, state: &CheckoutState) -> Result<Snapshot> {
+    /// Returns `None` when baseline metadata failed and impact must cover the full current workspace.
+    pub fn baseline(&mut self, state: &CheckoutState) -> Result<Option<Snapshot>> {
         let cache_path = self.cache_dir.join("baseline.json");
         let expected_key = self.context.key(state, true)?;
         if let Some(snapshot) = read_cache(&cache_path, &expected_key) {
             let _ = writeln!(self.host.error(), "Using cached baseline snapshot: {}", cache_path.display());
-            return Ok(snapshot);
+            return Ok(Some(snapshot));
         }
 
         let workspace = self.context.workspace_relative_path()?;
         let mut worktree = TemporaryWorktree::create(self.host, self.context.git_root, state.head())?;
         let workspace_dir = worktree.path.join(&workspace);
         let snapshot_result = if workspace_dir.join("Cargo.toml").is_file() {
-            let metadata = cargo::snapshot_metadata(self.host, Some(&workspace_dir))
-                .map_err(|error| Error::Other(format!("Failed to read resolved baseline Cargo metadata: {error}")))?;
-            let context = SnapshotContext {
-                config: self.context.config,
-                metadata: &metadata,
-                git_root: &worktree.path,
-            };
-            Snapshot::build(self.host, &context, state)
+            cargo::snapshot_metadata(self.host, Some(&workspace_dir)).and_then(|metadata| {
+                let context = SnapshotContext {
+                    config: self.context.config,
+                    metadata: &metadata,
+                    git_root: &worktree.path,
+                };
+                Snapshot::build(self.host, &context, state)
+            })
         } else {
             Snapshot::missing_workspace(&self.context, state)
         };
         let cleanup_result = worktree.cleanup(self.host);
         let snapshot = match (snapshot_result, cleanup_result) {
             (Ok(snapshot), Ok(())) => snapshot,
+            (Err(Error::CargoCommand(message)), Ok(())) => {
+                let _ = writeln!(
+                    self.host.error(),
+                    "Warning: Cargo metadata failed for baseline '{}': {message}\n\
+                     Baseline impact is unknown; selecting every current workspace package in all tiers. \
+                     The failed baseline snapshot will not be cached.",
+                    state.head()
+                );
+                return Ok(None);
+            }
             (Err(primary), Ok(())) => return Err(primary),
             (Ok(_), Err(cleanup)) => return Err(cleanup),
             (Err(primary), Err(cleanup)) => {
@@ -82,7 +93,7 @@ impl<'a, H: Host> SnapshotCache<'a, H> {
             }
         };
         write_cache(&cache_path, &snapshot)?;
-        Ok(snapshot)
+        Ok(Some(snapshot))
     }
 }
 
@@ -170,6 +181,8 @@ mod tests {
         stderr: Vec<u8>,
         exit_code: Option<i32>,
         command_calls: Vec<(String, Vec<String>)>,
+        baseline_metadata_override: Option<io::Result<Output>>,
+        fail_worktree_cleanup: bool,
     }
 
     impl ProcessHost {
@@ -180,6 +193,8 @@ mod tests {
                 stderr: Vec::new(),
                 exit_code: None,
                 command_calls: Vec::new(),
+                baseline_metadata_override: None,
+                fail_worktree_cleanup: false,
             }
         }
 
@@ -247,12 +262,26 @@ mod tests {
                 command.to_string_lossy().into_owned(),
                 args.iter().map(|arg| (*arg).to_string()).collect(),
             ));
+            if args.first() == Some(&"metadata")
+                && working_dir != Some(self.current_dir.as_path())
+                && let Some(output) = self.baseline_metadata_override.take()
+            {
+                return output;
+            }
             let mut process = Command::new(command);
             let _ = process.args(args);
             if let Some(working_dir) = working_dir {
                 let _ = process.current_dir(working_dir);
             }
-            process.output()
+            let output = process.output()?;
+            if self.fail_worktree_cleanup && args.starts_with(&["worktree", "remove"]) {
+                assert!(
+                    output.status.success(),
+                    "real worktree cleanup must succeed before simulating a failure"
+                );
+                return Ok(crate::test_helpers::failure_output("simulated cleanup failure"));
+            }
+            Ok(output)
         }
     }
 
@@ -621,6 +650,194 @@ mod tests {
 
         assert_eq!(host.exit_code, None, "{}", host.stderr());
         assert_eq!(fs::read_to_string(output).unwrap(), "workspace-lib@1.2.3\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn repaired_manifest_widens_all_tiers_without_caching_the_failed_baseline() {
+        let root = repository("repaired-manifest");
+        write_dependency_workspace(&root, "1.0.0", false);
+        commit(&root, "valid baseline");
+        git(&root, &["tag", "baseline"]);
+        let output = root.join("target/impact.packages");
+        let initial = invoke(&root, &output);
+        assert_eq!(initial.exit_code, Some(0), "{}", initial.stderr());
+        let baseline_cache = root.join("target/cargo-delta/baseline.json");
+        let stale_cache = fs::read(&baseline_cache).unwrap();
+
+        let manifest = root.join("core/Cargo.toml");
+        let valid_manifest = fs::read_to_string(&manifest).unwrap();
+        fs::write(
+            &manifest,
+            format!("{valid_manifest}\n[dev-dependencies]\nmissing.workspace = true\n"),
+        )
+        .unwrap();
+        commit(&root, "break workspace inheritance");
+        git(&root, &["tag", "--force", "baseline"]);
+        let baseline_sha = git_output(&root, &["rev-parse", "baseline"]);
+        fs::write(&manifest, valid_manifest).unwrap();
+        commit(&root, "repair workspace inheritance");
+        let mut host = ProcessHost::new(root.clone());
+
+        crate::run(
+            &mut host,
+            ["cargo", "delta", "impact", "--base-ref", "baseline"].map(str::to_string),
+        );
+
+        assert_eq!(host.exit_code, None, "{}", host.stderr());
+        let report: serde_json::Value = serde_json::from_slice(&host.stdout).unwrap();
+        assert_eq!(
+            report,
+            serde_json::json!({
+                "Modified": ["app", "core", "unrelated"],
+                "Affected": ["app", "core", "unrelated"],
+                "Required": ["app", "core", "unrelated"],
+            })
+        );
+        assert!(host.stderr().contains(&baseline_sha));
+        assert!(host.stderr().contains("missing"));
+        assert!(host.stderr().contains("Baseline impact is unknown"));
+        assert_eq!(host.worktree_adds(), 1);
+        assert_eq!(host.worktree_removes(), 1);
+        assert_eq!(fs::read(&baseline_cache).unwrap(), stale_cache);
+        let retry = invoke(&root, &output);
+        assert_eq!(retry.exit_code, None, "{}", retry.stderr());
+        assert_eq!(fs::read_to_string(&output).unwrap(), "app@0.1.0\ncore@0.1.0\nunrelated@0.1.0\n");
+        assert!(retry.stderr().contains("Using cached current snapshot"));
+        assert!(retry.stderr().contains("Baseline impact is unknown"));
+        assert_eq!(retry.worktree_adds(), 1);
+        assert_eq!(retry.worktree_removes(), 1);
+        assert_eq!(fs::read(&baseline_cache).unwrap(), stale_cache);
+        assert_eq!(
+            git_output(&root, &["worktree", "list", "--porcelain"]).matches("worktree ").count(),
+            1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn repaired_lockfile_recovers_from_resolved_baseline_metadata_failure() {
+        let root = repository("repaired-lockfile");
+        write_workspace(&root, 1);
+        fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+        commit(&root, "invalid baseline lockfile");
+        git(&root, &["tag", "baseline"]);
+        run_cargo(&root, &["generate-lockfile"]);
+        commit(&root, "repair lockfile");
+        let output = root.join("target/impact.packages");
+
+        let host = invoke(&root, &output);
+
+        assert_eq!(host.exit_code, None, "{}", host.stderr());
+        assert_eq!(fs::read_to_string(output).unwrap(), "workspace-lib@1.2.3\n");
+        assert!(host.stderr().contains("Baseline impact is unknown"));
+        assert!(host.stderr().contains("--locked"));
+        assert_eq!(host.metadata_calls(), 4);
+        assert_eq!(host.worktree_removes(), 1);
+        assert!(!root.join("target/cargo-delta/baseline.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn invalid_current_metadata_is_fatal_for_impact_and_snapshot() {
+        for resolved in [false, true] {
+            let root = repository(if resolved {
+                "invalid-current-resolution"
+            } else {
+                "invalid-current-manifest"
+            });
+            write_workspace(&root, 1);
+            commit(&root, "baseline");
+            git(&root, &["tag", "baseline"]);
+            if resolved {
+                fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+            } else {
+                fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"missing\"]\n").unwrap();
+            }
+            let output = root.join("target/impact.packages");
+
+            let host = invoke(&root, &output);
+
+            assert_eq!(host.exit_code, Some(1), "{}", host.stderr());
+            assert!(host.stderr().contains("current Cargo metadata"));
+            assert!(!host.stderr().contains("Baseline impact is unknown"));
+            assert_eq!(host.worktree_adds(), 0);
+            assert!(!output.exists());
+            let snapshot_host = snapshot(&root, Some(&output));
+            assert_eq!(snapshot_host.exit_code, Some(1), "{}", snapshot_host.stderr());
+            assert!(snapshot_host.stderr().contains("Error getting cargo metadata"));
+            assert!(!output.exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn baseline_operational_failures_are_fatal_and_clean_up_the_worktree() {
+        use crate::test_helpers::success_output;
+
+        for (name, response, expected) in [
+            (
+                "spawn",
+                Err(io::Error::other("simulated spawn failure")),
+                "Failed to execute cargo command",
+            ),
+            ("json", Ok(success_output("invalid JSON")), "Failed to parse cargo metadata JSON"),
+        ] {
+            let root = repository(name);
+            write_workspace(&root, 1);
+            commit(&root, "baseline");
+            git(&root, &["tag", "baseline"]);
+            let mut host = ProcessHost::new(root.clone());
+            host.baseline_metadata_override = Some(response);
+
+            crate::run(
+                &mut host,
+                ["cargo", "delta", "impact", "--base-ref", "baseline"].map(str::to_string),
+            );
+
+            assert_eq!(host.exit_code, Some(1), "{}", host.stderr());
+            assert!(host.stderr().contains(expected), "{}", host.stderr());
+            assert!(!host.stderr().contains("Baseline impact is unknown"));
+            assert!(host.stdout.is_empty());
+            assert_eq!(host.worktree_removes(), 1);
+            assert_eq!(
+                git_output(&root, &["worktree", "list", "--porcelain"]).matches("worktree ").count(),
+                1
+            );
+            assert!(!root.join("target/cargo-delta/baseline.json").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn baseline_metadata_recovery_does_not_hide_cleanup_failure() {
+        let root = repository("baseline-cleanup-failure");
+        write_workspace(&root, 1);
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"missing\"]\n").unwrap();
+        commit(&root, "invalid baseline");
+        git(&root, &["tag", "baseline"]);
+        write_workspace(&root, 1);
+        commit(&root, "repair manifest");
+        let mut host = ProcessHost::new(root.clone());
+        host.fail_worktree_cleanup = true;
+
+        crate::run(
+            &mut host,
+            ["cargo", "delta", "impact", "--base-ref", "baseline"].map(str::to_string),
+        );
+
+        assert_eq!(host.exit_code, Some(1), "{}", host.stderr());
+        assert!(host.stderr().contains("missing"));
+        assert!(host.stderr().contains("simulated cleanup failure"));
+        assert!(!host.stderr().contains("Baseline impact is unknown"));
+        assert!(host.stdout.is_empty());
+        assert_eq!(host.worktree_removes(), 1);
+        assert!(!root.join("target/cargo-delta/baseline.json").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -50,6 +50,13 @@ tree, and caches the snapshots under `target/cargo-delta/`. Later invocations
 reuse each snapshot while its embedded state key still matches. The comparison
 includes committed, staged, unstaged, deleted, and non-ignored untracked files.
 
+If Cargo metadata fails at the historical baseline, managed impact analysis
+logs the failure and selects every current workspace package in all three
+tiers. The failed baseline snapshot is not cached, so later runs retry it.
+Current workspace metadata must still be valid; Git, process-launch, malformed
+metadata output, and worktree-cleanup errors remain fatal. Standalone
+`cargo delta snapshot` does not use this recovery path.
+
 By default the command prints the full `Impact` JSON with all three tiers. Use
 the tier toggles (`--modified`, `--affected`, `--required`) to filter. To plug
 the result straight into `cargo`, change the format:

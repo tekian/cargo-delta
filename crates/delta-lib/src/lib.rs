@@ -231,7 +231,7 @@ fn select_snapshots(
     host: &mut impl Host,
     config: &config::LoadedConfig,
     command: &ImpactCommand,
-) -> error::Result<(Snapshot, Snapshot, git::GitComparison, PathBuf, cargo::CargoMetadata)> {
+) -> error::Result<(Option<Snapshot>, Snapshot, git::GitComparison, PathBuf, cargo::CargoMetadata)> {
     let caller_dir = host
         .current_dir()
         .map_err(|error| error::Error::Other(format!("Failed to get current directory: {error}")))?;
@@ -279,7 +279,7 @@ fn select_snapshots(
     let baseline = match baseline_override {
         Some((path, snapshot)) => {
             snapshot.warn_if_stale(host, path, &baseline_key, "baseline");
-            snapshot
+            Some(snapshot)
         }
         None => SnapshotCache::new(host, context).baseline(&comparison.base)?,
     };
@@ -301,12 +301,11 @@ fn impact(host: &mut impl Host, config: &config::LoadedConfig, command: &ImpactC
             return;
         }
     };
-    let widen = !baseline_tree.workspace_present();
+    let baseline_tree = baseline_tree.as_ref().filter(|snapshot| snapshot.workspace_present());
+    let widen = baseline_tree.is_none();
     let diff = comparison.diff;
-    let cargo_changes = if widen {
-        cargo_inputs::CargoInputChanges::default()
-    } else {
-        match cargo_inputs::classify(host, &git_root, &comparison.base, &diff, &baseline_tree, &current_tree) {
+    let cargo_changes = if let Some(baseline_tree) = baseline_tree {
+        match cargo_inputs::classify(host, &git_root, &comparison.base, &diff, baseline_tree, &current_tree) {
             Ok(changes) => changes,
             Err(error) => {
                 let _ = writeln!(host.error(), "Error classifying Cargo input changes: {error}");
@@ -314,6 +313,8 @@ fn impact(host: &mut impl Host, config: &config::LoadedConfig, command: &ImpactC
                 return;
             }
         }
+    } else {
+        cargo_inputs::CargoInputChanges::default()
     };
 
     if diff.changed.is_empty() && diff.deleted.is_empty() && !widen {
@@ -333,15 +334,15 @@ fn impact(host: &mut impl Host, config: &config::LoadedConfig, command: &ImpactC
     }
     let _ = writeln!(host.error());
 
-    let result = if widen {
+    let result = if let Some(baseline_tree) = baseline_tree {
+        get_impacted_packages(host, baseline_tree, &current_tree, &diff, &cargo_changes, &config.value)
+    } else {
         let packages: HashSet<PackageId> = current_tree.packages.get_all_package_ids().into_iter().collect();
         Impact {
             modified: packages.clone(),
             affected: packages.clone(),
             required: packages,
         }
-    } else {
-        get_impacted_packages(host, &baseline_tree, &current_tree, &diff, &cargo_changes, &config.value)
     };
 
     if !emit_result_with_metadata(
